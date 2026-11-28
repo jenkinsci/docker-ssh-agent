@@ -6,29 +6,6 @@ properties([
     pipelineTriggers([cron(cronExpr)]),
 ])
 
-def agentSelector(String imageType, retryCounter) {
-    def platform
-    switch (imageType) {
-        // Windows
-        case ~/(nanoserver|windowsservercore).*/:
-            platform = 'windows-2025'
-            break
-
-        // Linux
-        default:
-            // Need Docker in a VM.
-            platform = 'docker && linux && amd64'
-            break
-    }
-
-    // Defined in https://github.com/jenkins-infra/pipeline-library/blob/master/vars/infra.groovy
-    return infra.getBuildAgentLabel([
-        useContainerAgent: false,
-        platform: platform,
-        spotRetryCounter: retryCounter
-    ])
-}
-
 def allImagesTypeAndTheirVariants = [
     'alpine_jdk21':               ['linux', 'alpine', 'jdk21'],
     'alpine_jdk25':               ['linux', 'alpine', 'jdk25'],
@@ -42,11 +19,26 @@ def allImagesTypeAndTheirVariants = [
 // Specify java release(s) to build for Windows images
 def allWindowsJavaReleases = [21, 25]
 
+// Set to a version via a replay to simulate a publication (won't push anything)
+def simulateTagPublication = ''
+
+// Container registry credentials not available on ci.jenkins.io
+def withContainerRegistry = false
+
+// Publication only when simulated or on trusted.ci.jenkins.io
+def doPublish = (!simulateTagPublication.isEmpty())
+if (infra.isTrustedCiController()) {
+    doPublish = true
+    withContainerRegistry = true
+}
+
+def tag = simulateTagPublication ?: env.TAG_NAME
+
 def imageTypesToBuild = allImagesTypeAndTheirVariants.keySet().toList()
 def windowsJavaReleases = allWindowsJavaReleases.collect()
 if (env.CHANGE_ID) {
     def requestedVariants = []
-    pullRequest.labels.each { label -> 
+    pullRequest.labels.each { label ->
         if (label.startsWith('variant-')) {
             requestedVariants << label.replace('variant-', '')
         }
@@ -71,79 +63,78 @@ if (env.CHANGE_ID) {
 }
 
 // Specify parallel stages
-def parallelStages = [failFast: false]
+def builds = [failFast: false]
 imageTypesToBuild.each { imageType ->
-    parallelStages[imageType] = {
+    def label = 'linux'
+    if (imageType.startsWith('nanoserver') || imageType.startsWith('windowsserver')) {
+        label = 'windows-2025'
+    }
+    builds[imageType] = {
         withEnv([
             "IMAGE_TYPE=${imageType}",
-            "REGISTRY_ORG=${infra.isTrustedCiController() ? 'jenkins' : 'jenkins4eval'}",
         ]) {
-            int retryCounter = 0
-            retry(count: 2, conditions: [agent(), nonresumable()]) {
-                // Use local variable to manage concurrency and increment BEFORE spinning up any agent
-                final String resolvedAgentLabel = agentSelector(imageType, retryCounter)
-                retryCounter++
-                node(resolvedAgentLabel) {
-                    timeout(time: 60, unit: 'MINUTES') {
-                        checkout scm
-                        if (isUnix()) {
-                            stage("Prepare Docker on ${resolvedAgentLabel}") {
-                                sh 'make docker-init'
+            nodeWithTimeout(label, withContainerRegistry) {
+                stage('Checkout') {
+                    checkout scm
+                }
+
+                stage('Build') {
+                    if (isUnix()) {
+                        sh 'make docker-init'
+                        sh 'make build'
+                    } else {
+                        windowsJavaReleases.each { javaRelease ->
+                            withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
+                                powershell './build.ps1 build'
                             }
                         }
-                        // This function is defined in the jenkins-infra/pipeline-library
-                        if (infra.isTrustedCiController()) {
-                            // trusted.ci.jenkins.io builds (e.g. publication to DockerHub)
-                            stage('Deploy to DockerHub') {
-                                withEnv([
-                                    "ON_TAG=true",
-                                    "VERSION=${env.TAG_NAME}",
-                                ]) {
-                                    // This function is defined in the jenkins-infra/pipeline-library
-                                    infra.withContainerRegistry {
-                                        if (isUnix()) {
-                                            sh 'make publish'
-                                        } else {
-                                            windowsJavaReleases.each { javaRelease ->
-                                                withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
-                                                    powershell './build.ps1 build'
-                                                    powershell './build.ps1 publish'
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        archiveArtifacts artifacts: 'build-windows_*.yaml', allowEmptyArchive: true
+                    }
+                }
+
+                if (doPublish) {
+                    echo 'Skipping tests on publication'
+                } else {
+                    stage('Test') {
+                        if (isUnix()) {
+                            sh 'make test'
                         } else {
-                            // ci.jenkins.io builds (e.g. no publication)
-                            stage('Build') {
-                                if (isUnix()) {
-                                    sh 'make build'
-                                } else {
-                                    windowsJavaReleases.each { javaRelease ->
-                                        withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
-                                            powershell './build.ps1 build'
-                                        }
-                                        archiveArtifacts artifacts: 'build-windows*.yaml', allowEmptyArchive: true
-                                    }
+                            windowsJavaReleases.each { javaRelease ->
+                                withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
+                                    powershell './build.ps1 test'
                                 }
                             }
-                            stage('Test') {
-                                if (isUnix()) {
-                                    sh 'make test'
-                                } else {
-                                    windowsJavaReleases.each { javaRelease ->
-                                        withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
-                                            powershell './build.ps1 test'
-                                        }
-                                    }
-                                }
-                                junit 'target/**/junit-results*.xml'
-                            }
-                            // If the tests are passing for Linux AMD64, then we can build all the CPU architectures
+                        }
+                        junit 'target/**/junit-results*.xml'
+                    }
+
+                    if (isUnix()) {
+                        // If the tests are passing for Linux AMD64, then we can build all the CPU architectures
+                        stage('Multi-Arch Build') {
+                            sh 'make "multiarchbuild-${IMAGE_TYPE}"'
+                        }
+                    }
+                }
+
+                if (doPublish) {
+                    stage('Publish') {
+                        // Only publish when a tag triggered the build
+                        if (!tag) {
+                            echo 'No tag: no publication'
+                            return
+                        }
+                        withEnv([
+                            "ON_TAG=true",
+                            "VERSION=${tag}",
+                            "BAKE_TARGET=${imageType}",
+                        ]) {
                             if (isUnix()) {
-                                stage('Multi-Arch Build') {
-                                    sh 'make "multiarchbuild-${IMAGE_TYPE}"'
+                                sh 'make publish'
+                            } else {
+                                windowsJavaReleases.each { javaRelease ->
+                                    withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
+                                        powershell './build.ps1 publish'
+                                    }
                                 }
                             }
                         }
@@ -155,5 +146,32 @@ imageTypesToBuild.each { imageType ->
 }
 
 // Execute parallel stages
-parallel parallelStages
+parallel builds
+
+void nodeWithTimeout(String label, boolean withContainerRegistry, def body) {
+    int retryCounter = 0
+    retry(count: 2, conditions: [agent(), nonresumable()]) {
+        String resolvedAgentLabel = label
+
+        resolvedAgentLabel = infra.getBuildAgentLabel([
+            useContainerAgent: false,
+            platform: label,
+            spotRetryCounter: retryCounter
+        ])
+
+        retryCounter++
+        node(resolvedAgentLabel) {
+            timeout(time: 60, unit: 'MINUTES') {
+                if (withContainerRegistry) {
+                    infra.withContainerRegistry {
+                        body.call()
+                    }
+                } else {
+                    body.call()
+                }
+            }
+        }
+    }
+}
+
 // // vim: ft=groovy
