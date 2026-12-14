@@ -9,12 +9,7 @@ properties([
 def agentSelector(String imageType, retryCounter) {
     def platform
     switch (imageType) {
-        // nanoserver-ltsc2022 and windowservercore-ltsc2022
-        case ~/.*2022/:
-            platform = 'windows-2022'
-            break
-
-        // All other Windows images
+        // Windows
         case ~/(nanoserver|windowsservercore).*/:
             platform = 'windows-2025'
             break
@@ -34,20 +29,54 @@ def agentSelector(String imageType, retryCounter) {
     ])
 }
 
+def allImagesTypeAndTheirVariants = [
+    'alpine_jdk21':               ['linux', 'alpine', 'jdk21'],
+    'alpine_jdk25':               ['linux', 'alpine', 'jdk25'],
+    'debian_jdk21':               ['linux', 'debian', 'jdk21'],
+    'debian_jdk25':               ['linux', 'debian', 'jdk25'],
+    'nanoserver-ltsc2022':        ['windows', 'nanoserver', 'jdk21', 'jdk25'],
+    'windowsservercore-ltsc2022': ['windows', 'windowsservercore', 'jdk21', 'jdk25'],
+    'windowsservercore-ltsc2025': ['windows', 'windowsservercore', 'jdk21', 'jdk25'],
+]
+
+// Specify java release(s) to build for Windows images
+def allWindowsJavaReleases = [21, 25]
+
+def imageTypesToBuild = allImagesTypeAndTheirVariants.keySet().toList()
+def windowsJavaReleases = allWindowsJavaReleases.collect()
+if (env.CHANGE_ID) {
+    def requestedVariants = []
+    pullRequest.labels.each { label -> 
+        if (label.startsWith('variant-')) {
+            requestedVariants << label.replace('variant-', '')
+        }
+    }
+    if (requestedVariants) {
+        echo "Building only selected variant(s): ${requestedVariants}"
+
+        imageTypesToBuild = allImagesTypeAndTheirVariants.findAll { image, variants ->
+            variants.any { it in requestedVariants }
+        }.keySet().toList()
+
+        // Special case for JDK variants and Windows Java releases
+        if (requestedVariants.any { it ==~ /jdk\d+/ }) {
+            windowsJavaReleases = []
+            requestedVariants.findAll { it.contains('jdk') }.each {
+                windowsJavaReleases += it.replace('jdk', '')
+            }
+            echo "Building only Windows Java release(s): ${windowsJavaReleases}"
+        }
+        echo "Images to build: ${imageTypesToBuild}"
+    }
+}
+
 // Specify parallel stages
 def parallelStages = [failFast: false]
-[
-    'alpine_jdk21',
-    'alpine_jdk25',
-    'debian_jdk21',
-    'debian_jdk25',
-    'nanoserver-ltsc2022',
-    'windowsservercore-ltsc2022'
-].each { imageType ->
+imageTypesToBuild.each { imageType ->
     parallelStages[imageType] = {
         withEnv([
             "IMAGE_TYPE=${imageType}",
-            "REGISTRY_ORG=${infra.isTrusted() ? 'jenkins' : 'jenkins4eval'}",
+            "REGISTRY_ORG=${infra.isTrustedCiController() ? 'jenkins' : 'jenkins4eval'}",
         ]) {
             int retryCounter = 0
             retry(count: 2, conditions: [agent(), nonresumable()]) {
@@ -63,7 +92,7 @@ def parallelStages = [failFast: false]
                             }
                         }
                         // This function is defined in the jenkins-infra/pipeline-library
-                        if (infra.isTrusted()) {
+                        if (infra.isTrustedCiController()) {
                             // trusted.ci.jenkins.io builds (e.g. publication to DockerHub)
                             stage('Deploy to DockerHub') {
                                 withEnv([
@@ -71,12 +100,16 @@ def parallelStages = [failFast: false]
                                     "VERSION=${env.TAG_NAME}",
                                 ]) {
                                     // This function is defined in the jenkins-infra/pipeline-library
-                                    infra.withDockerCredentials {
+                                    infra.withContainerRegistry {
                                         if (isUnix()) {
                                             sh 'make publish'
                                         } else {
-                                            powershell '& ./build.ps1 build'
-                                            powershell '& ./build.ps1 publish'
+                                            windowsJavaReleases.each { javaRelease ->
+                                                withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
+                                                    powershell './build.ps1 build'
+                                                    powershell './build.ps1 publish'
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -87,15 +120,23 @@ def parallelStages = [failFast: false]
                                 if (isUnix()) {
                                     sh 'make build'
                                 } else {
-                                    powershell '& ./build.ps1 build'
-                                    archiveArtifacts artifacts: 'build-windows.yaml', allowEmptyArchive: true
+                                    windowsJavaReleases.each { javaRelease ->
+                                        withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
+                                            powershell './build.ps1 build'
+                                        }
+                                        archiveArtifacts artifacts: 'build-windows*.yaml', allowEmptyArchive: true
+                                    }
                                 }
                             }
                             stage('Test') {
                                 if (isUnix()) {
                                     sh 'make test'
                                 } else {
-                                    powershell '& ./build.ps1 test'
+                                    windowsJavaReleases.each { javaRelease ->
+                                        withEnv(["JAVA_RELEASE_OVERRIDE=${javaRelease}"]) {
+                                            powershell './build.ps1 test'
+                                        }
+                                    }
                                 }
                                 junit 'target/**/junit-results*.xml'
                             }
