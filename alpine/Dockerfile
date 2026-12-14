@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-ARG ALPINE_TAG=3.24.1
+ARG ALPINE_TAG=3.25.0
 FROM alpine:"${ALPINE_TAG}" AS jre-build
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
@@ -49,8 +49,14 @@ RUN apk add --no-cache \
 
 RUN case "$(jlink --version 2>&1)" in \
     "21."*) set -- "--compress=zip-6" --add-modules ALL-MODULE-PATH ;; \
-    # JDK 25 switches to a minimal module set for smaller images
-    "25"*) set -- "--compress=zip-6" --add-modules "java.base,java.logging,java.xml,java.management,java.net.http,jdk.crypto.ec" ;; \
+    # JDK 25 switches to a minimal module set for smaller images.
+    # Modules on top of the base set, required by code that Jenkins core and plugins run on the agent:
+    # - java.sql: hudson.util.Secret (credentials masking, e.g. withCredentials) via Stapler and commons-beanutils
+    # - java.desktop: java.beans, used by commons-beanutils/commons-digester (e.g. warnings-ng XML report parsers)
+    # - jdk.net: Apache HttpClient 5 (e.g. http_request plugin)
+    # - java.naming: logback, used by tools started with the agent JVM (e.g. SonarScanner CLI)
+    # - jdk.unsupported: sun.misc.Unsafe (e.g. Groovy in the agent script console)
+    "25"*) set -- "--compress=zip-6" --add-modules "java.base,java.logging,java.xml,java.management,java.net.http,jdk.crypto.ec,java.sql,java.desktop,jdk.net,java.naming,jdk.unsupported" ;; \
     *) echo "ERROR: unmanaged jlink version pattern" && exit 1 ;; \
   esac; \
   jlink \
@@ -61,7 +67,7 @@ RUN case "$(jlink --version 2>&1)" in \
     --output /javaruntime
 
 # Downloading git-lfs from this intermediate stage as there is no wget/curl in the final one
-ARG GIT_LFS_VERSION=3.8.0
+ARG GIT_LFS_VERSION=3.8.1
 RUN arch=$(uname -m | sed -e 's/x86_64/amd64/g' -e 's/aarch64/arm64/g') \
   && curl -L -s -o git-lfs.tgz "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-linux-${arch}-v${GIT_LFS_VERSION}.tar.gz"
 

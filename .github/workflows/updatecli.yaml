@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Updatecli in the runner
-        uses: updatecli/updatecli-action@v3.6.0
+        uses: updatecli/updatecli-action@v3.13.0
 
       - name: Run Updatecli in Dry Run mode
         if: github.ref != 'refs/heads/master'
@@ -31,3 +31,9 @@ jobs:
         run: updatecli pipeline apply --config ./updatecli/updatecli.d --values ./updatecli/values.github-action.yaml --values ./updatecli/values.temurin.yaml
         env:
           UPDATECLI_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update JDK bump PR titles
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/update-jdk-pr-titles.sh

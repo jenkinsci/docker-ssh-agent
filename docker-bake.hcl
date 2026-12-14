@@ -24,7 +24,7 @@ variable "VERSION" {
 }
 
 variable "ALPINE_FULL_TAG" {
-  default = "3.24.1"
+  default = "3.25.0"
 }
 
 variable "ALPINE_SHORT_TAG" {
@@ -32,7 +32,7 @@ variable "ALPINE_SHORT_TAG" {
 }
 
 variable "DEBIAN_RELEASE" {
-  default = "trixie-20260824"
+  default = "trixie-20261123"
 }
 
 # Set this value to a specific Windows version to override Windows versions to build returned by windowsversions function
