@@ -6,6 +6,10 @@ on:
     - cron: '0 1 * * *' # Once a day at 01:00am UTC
   push:
   pull_request:
+
+# Only allow 1 updatecli build at a time to avoid orphaned updatecli branches
+concurrency: "updatecli"
+
 jobs:
   updatecli:
     runs-on: ubuntu-latest
@@ -14,9 +18,10 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Updatecli in the runner
-        uses: updatecli/updatecli-action@v3.4.0
+        uses: updatecli/updatecli-action@v3.13.0
 
       - name: Run Updatecli in Dry Run mode
+        if: github.ref != 'refs/heads/master'
         run: updatecli pipeline diff --config ./updatecli/updatecli.d --values ./updatecli/values.github-action.yaml --values ./updatecli/values.temurin.yaml
         env:
           UPDATECLI_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -26,3 +31,9 @@ jobs:
         run: updatecli pipeline apply --config ./updatecli/updatecli.d --values ./updatecli/values.github-action.yaml --values ./updatecli/values.temurin.yaml
         env:
           UPDATECLI_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update JDK bump PR titles
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/update-jdk-pr-titles.sh
